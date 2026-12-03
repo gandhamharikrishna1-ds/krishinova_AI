@@ -15,6 +15,11 @@ THREAT_AUDIO = {
 }
 
 THREAT_PRIORITY = tuple(THREAT_AUDIO)
+CUSTOM_CONFIDENCE = 0.50
+COCO_CONFIDENCE = 0.40
+VALIDATION_FRAMES = 3
+VALIDATION_IOU = 0.30
+DUPLICATE_IOU = 0.50
 
 
 class AlertEngine:
@@ -118,6 +123,109 @@ def iou(box1, box2):
     return intersection / union
 
 
+def alert_name(name):
+    return "Cow" if name == "cow" else name
+
+
+def detection_group(name):
+    normalized_name = alert_name(name)
+    return "Bird" if normalized_name in {"Bird", "Crow"} else normalized_name
+
+
+def remove_duplicate_detections(detections):
+    """Keep one alert candidate when both models locate the same animal."""
+    ordered = sorted(
+        detections,
+        key=lambda detection: (
+            detection["name"] == "Crow",
+            detection["confidence"],
+        ),
+        reverse=True,
+    )
+    unique = []
+
+    for detection in ordered:
+        duplicate = any(
+            detection["source"] != existing["source"]
+            and detection_group(detection["name"])
+            == detection_group(existing["name"])
+            and iou(detection["box"], existing["box"]) >= DUPLICATE_IOU
+            for existing in unique
+        )
+        if duplicate:
+            print(
+                "[DEDUP] suppressed duplicate "
+                f"class={detection['name']} source={detection['source']} "
+                f"conf={detection['confidence']:.3f} "
+                f"box={[round(value, 1) for value in detection['box']]}"
+            )
+        else:
+            unique.append(detection)
+
+    return unique
+
+
+class ThreatDetectionValidator:
+    def __init__(self, required_frames=VALIDATION_FRAMES, match_iou=VALIDATION_IOU):
+        self.required_frames = required_frames
+        self.match_iou = match_iou
+        self.tracks = {}
+
+    def update(self, detections):
+        current_tracks = {}
+        validated = []
+        grouped = {}
+        for detection in detections:
+            grouped.setdefault(alert_name(detection["name"]), []).append(detection)
+
+        for name, candidates in grouped.items():
+            previous_tracks = self.tracks.get(name, [])
+            matched_previous = set()
+            name_tracks = []
+
+            for detection in sorted(
+                candidates,
+                key=lambda candidate: candidate["confidence"],
+                reverse=True,
+            ):
+                matches = [
+                    (iou(detection["box"], track["box"]), index, track)
+                    for index, track in enumerate(previous_tracks)
+                    if index not in matched_previous
+                ]
+                best_match = max(matches, default=(0, -1, None), key=lambda item: item[0])
+
+                if best_match[0] >= self.match_iou:
+                    _, previous_index, previous_track = best_match
+                    matched_previous.add(previous_index)
+                    hits = previous_track["hits"] + 1
+                else:
+                    hits = 1
+
+                track = {"box": detection["box"], "hits": hits}
+                name_tracks.append(track)
+                if hits >= self.required_frames:
+                    validated.append(detection)
+                    if hits == self.required_frames:
+                        print(
+                            f"[VALIDATED] class={detection['name']} "
+                            f"source={detection['source']} "
+                            f"conf={detection['confidence']:.3f} "
+                            f"box={[round(value, 1) for value in detection['box']]}"
+                        )
+                else:
+                    print(
+                        f"[VALIDATING] class={detection['name']} "
+                        f"source={detection['source']} "
+                        f"frames={hits}/{self.required_frames}"
+                    )
+
+            current_tracks[name] = name_tracks
+
+        self.tracks = current_tracks
+        return validated
+
+
 # ==========================================
 # WEBCAM
 # ==========================================
@@ -132,6 +240,7 @@ print("KrishiNova AI started.")
 print("Press Q to quit.")
 
 alert_engine = AlertEngine(cooldown_seconds=10)
+threat_validator = ThreatDetectionValidator()
 
 while True:
 
@@ -149,7 +258,7 @@ while True:
 
     coco_result = coco_model.predict(
         frame,
-        conf=0.40,
+        conf=COCO_CONFIDENCE,
         verbose=False
     )[0]
 
@@ -162,6 +271,13 @@ while True:
         name = coco_model.names[class_id]
 
         coords = box.xyxy[0].cpu().numpy().tolist()
+
+        if name in {"bird", "cow", "elephant"}:
+            print(
+                f"[MODEL OUTPUT] class={name} source=COCO "
+                f"conf={confidence:.3f} "
+                f"box={[round(value, 1) for value in coords]}"
+            )
 
         coco_boxes.append({
             "name": name,
@@ -195,7 +311,7 @@ while True:
 
     krishi_result = krishi_model.predict(
         frame,
-        conf=0.50,
+        conf=CUSTOM_CONFIDENCE,
         verbose=False
     )[0]
 
@@ -206,6 +322,12 @@ while True:
         name = krishi_model.names[class_id]
 
         coords = box.xyxy[0].cpu().numpy().tolist()
+
+        print(
+            f"[MODEL OUTPUT] class={name} source=KrishiNova "
+            f"conf={confidence:.3f} "
+            f"box={[round(value, 1) for value in coords]}"
+        )
 
         if name not in CUSTOM_THREATS:
             continue
@@ -233,6 +355,8 @@ while True:
                 "source": "KrishiNova"
             })
 
+    detections = remove_duplicate_detections(detections)
+    detections = threat_validator.update(detections)
     detected_threats, selected_threat, alert_status, attempt_description, iot_active = alert_engine.update(detections)
 
 

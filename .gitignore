@@ -1,10 +1,22 @@
 # Environment variables / secrets
 .env
 .env.*
+!.env.example
+!**/.env.example
+certs/
+*.pem
+*.key
+*.p12
+*.pfx
+*.crt
+*.cer
 
 # Python
 __pycache__/
 *.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
 .venv/
 venv/
 env/
@@ -25,6 +37,8 @@ Thumbs.db
 
 # Generated files
 *.log
+*.tmp
+*.temp
 runs/
 outputs/
 results/
@@ -32,6 +46,8 @@ results/
 # Large model files
 *.pt
 *.onnx
+*.zip
+KrishiNova_AI_Submission/
 
 # Python cache
-.pytest_cache/v
+.coverage
